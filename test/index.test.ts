@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import registerExtension, { createWebTools } from "../index.ts";
 import type { FetchPageOptions } from "../web-fetch.ts";
 import type { WebSearchOptions } from "../web-search.ts";
@@ -237,5 +237,25 @@ describe("tool call rendering", () => {
       expect(visibleWidth(line)).toBeLessThanOrEqual(40);
       expect(line).toContain("...");
     }
+  });
+
+  it("reuses the rendered array for the same width and resets on invalidate", () => {
+    const query = "q".repeat(200);
+    const component = webSearchTool.renderCall?.({ query }, plainTheme, {} as never);
+    if (!component) throw new Error("web_search renderCall is missing");
+    const line = `web_search "${query}"`;
+    const wide = component.render(80);
+    expect(wide).toEqual([truncateToWidth(line, 80)]);
+    expect(component.render(80)).toBe(wide);
+    const narrow = component.render(40);
+    expect(narrow).not.toBe(wide);
+    expect(narrow).toEqual([truncateToWidth(line, 40)]);
+    expect(visibleWidth(narrow[0])).toBeLessThanOrEqual(40);
+    expect(narrow[0]).toContain("...");
+    expect(component.render(40)).toBe(narrow);
+    component.invalidate();
+    const refreshed = component.render(80);
+    expect(refreshed).not.toBe(wide);
+    expect(refreshed).toEqual(wide);
   });
 });

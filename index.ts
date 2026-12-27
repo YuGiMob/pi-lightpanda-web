@@ -19,7 +19,18 @@ import {
 
 function toolCallLine(theme: Theme, name: string, detail: string) {
   const line = theme.fg("toolTitle", theme.bold(name)) + (detail ? ` ${theme.fg("accent", detail)}` : "");
-  return { render: (width: number) => [truncateToWidth(line, width)], invalidate: () => {} };
+  let cached: { width: number; lines: string[] } | null = null;
+  return {
+    render: (width: number) => {
+      if (cached === null || cached.width !== width) {
+        cached = { width, lines: [truncateToWidth(line, width)] };
+      }
+      return cached.lines;
+    },
+    invalidate: () => {
+      cached = null;
+    },
+  };
 }
 
 function collapsedArg(value: unknown): string {
