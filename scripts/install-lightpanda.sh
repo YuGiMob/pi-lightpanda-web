@@ -11,6 +11,7 @@ FORCE=0
 ALLOW_SHIM=1
 PRINT_PATH=0
 NO_CONFIGURE=0
+LATEST_VERSION=0
 
 usage() {
   cat <<'EOF'
@@ -18,14 +19,15 @@ Install the Lightpanda browser used by this package as its only network engine.
 
 Usage: bash scripts/install-lightpanda.sh [options]
 
-  --version=X    Release tag to install (default: the newest stable release, e.g. 1.0.0;
-                 pass --version=nightly for the nightly build)
-  --dir=PATH     Install directory (default: $XDG_DATA_HOME/pi-lightpanda-web/lightpanda)
-  --force        Reinstall even when a working binary is already present
-  --no-shim      Fail instead of bundling a newer libc when the system glibc is too old
-  --print-path   Print only the launcher path (for scripts and CI)
-  --no-configure Skip writing webRender.lightpandaPath into the global settings
-  -h, --help     Show this message
+  --version=X      Release tag to install (default: the newest stable release, e.g. 1.0.0;
+                   pass --version=nightly for the nightly build)
+  --latest-version Print the newest stable release tag and exit
+  --dir=PATH       Install directory (default: $XDG_DATA_HOME/pi-lightpanda-web/lightpanda)
+  --force          Reinstall even when a working binary is already present
+  --no-shim        Fail instead of bundling a newer libc when the system glibc is too old
+  --print-path     Print only the launcher path (for scripts and CI)
+  --no-configure   Skip writing webRender.lightpandaPath into the global settings
+  -h, --help       Show this message
 
 On Linux, if the release needs a newer glibc than the system provides, the script
 downloads Debian's libc6 for the current stable suite, extracts it into the install
@@ -36,6 +38,14 @@ and `--print-path` prints only the launcher path for scripts and CI.
 EOF
 }
 
+latest_release_version() {
+  curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=30" 2>/dev/null \
+    | grep -o '"tag_name":[[:space:]]*"[^"]*"' \
+    | sed -n 's/.*"\([^"]*\)"$/\1/p' \
+    | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+    | head -1 || true
+}
+
 for arg in "$@"; do
   case "$arg" in
     --version=*) VERSION="${arg#*=}" ;;
@@ -44,6 +54,7 @@ for arg in "$@"; do
     --no-shim) ALLOW_SHIM=0 ;;
     --print-path) PRINT_PATH=1 ;;
     --no-configure) NO_CONFIGURE=1 ;;
+    --latest-version) LATEST_VERSION=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $arg" >&2; usage >&2; exit 2 ;;
   esac
@@ -59,6 +70,15 @@ need() {
 need curl
 need awk
 need sed
+if [ "$LATEST_VERSION" = 1 ]; then
+  resolved="$(latest_release_version)"
+  if [ -z "$resolved" ]; then
+    echo "could not resolve the newest stable release" >&2
+    exit 1
+  fi
+  printf '%s\n' "$resolved"
+  exit 0
+fi
 
 os="$(uname -s)"
 arch="$(uname -m)"
@@ -90,11 +110,7 @@ EOF
 esac
 
 if [ -z "$VERSION" ]; then
-  VERSION="$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=30" 2>/dev/null \
-    | grep -o '"tag_name":[[:space:]]*"[^"]*"' \
-    | sed -n 's/.*"\([^"]*\)"$/\1/p' \
-    | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
-    | head -1 || true)"
+  VERSION="$(latest_release_version)"
   if [ -z "$VERSION" ]; then
     echo "could not resolve the newest release; falling back to $PINNED_FALLBACK_VERSION" >&2
     VERSION="$PINNED_FALLBACK_VERSION"

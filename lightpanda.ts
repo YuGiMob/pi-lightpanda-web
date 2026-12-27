@@ -18,6 +18,9 @@ const DEFAULT_WAIT_UNTIL = "networkidle";
 const DEFAULT_TIMEOUT_MS = 60_000;
 const PROBE_TIMEOUT_MS = 5_000;
 const METADATA_LINE_RE = /^(?:Title|Author|Date|Site|URL): /;
+const LATEST_VERSION_TIMEOUT_MS = 20_000;
+const UPDATE_TIMEOUT_MS = 10 * 60 * 1000;
+const INSTALLER_SCRIPT = fileURLToPath(new URL("./scripts/install-lightpanda.sh", import.meta.url));
 const CANCELLED_MESSAGE = "Failed to render URL: cancelled.";
 const TIMED_OUT_MESSAGE = "Failed to render URL: timed out.";
 const NO_TEXT_MESSAGE = "(page returned no readable text)";
@@ -79,13 +82,30 @@ export interface LightpandaRenderOptions {
   spawn?: LightpandaSpawn;
 }
 
-interface RunResult {
+export interface LightpandaScriptResult {
   code: number | null;
   stdout: string;
   stderr: string;
   timedOut: boolean;
   cancelled: boolean;
   missing: boolean;
+}
+
+export type LightpandaScriptRunner = (
+  args: string[],
+  options: { timeoutMs: number; signal?: AbortSignal },
+) => Promise<LightpandaScriptResult>;
+
+export interface LightpandaAdminOptions extends LightpandaRenderOptions {
+  scriptRunner?: LightpandaScriptRunner;
+  targetVersion?: string;
+}
+
+export interface LightpandaUpdateResult {
+  ok: boolean;
+  version: string | null;
+  path: string | null;
+  error: string;
 }
 
 interface LightpandaJson {
@@ -111,6 +131,7 @@ interface ProbeEntry {
 const NEGATIVE_PROBE_TTL_MS = 10_000;
 const availability = new Map<string, ProbeEntry>();
 let installPromise: Promise<boolean> | null = null;
+let updateInFlight = false;
 
 function binaryAvailable(launch: string[], spawn: LightpandaSpawn): Promise<boolean> {
   const key = launch.join(" ");
@@ -155,8 +176,8 @@ function runLightpanda(
   launch: string[],
   args: string[],
   options: { timeoutMs: number; signal?: AbortSignal; spawn: LightpandaSpawn },
-): Promise<RunResult> {
-  return new Promise<RunResult>((resolve) => {
+): Promise<LightpandaScriptResult> {
+  return new Promise<LightpandaScriptResult>((resolve) => {
     const state = {
       code: null as number | null,
       stdout: [] as Buffer[],
@@ -171,7 +192,10 @@ function runLightpanda(
       settled = true;
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", onAbort);
-      if (error && (error as NodeJS.ErrnoException).code === "ENOENT") state.missing = true;
+      if (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") state.missing = true;
+        else if (error.message) state.stderr.push(error.message);
+      }
       const stdout = Buffer.concat(state.stdout).toString("utf-8");
       resolve({ ...state, stdout, stderr: state.stderr.join("") });
     };
@@ -220,7 +244,7 @@ function headerValue(headers: LightpandaJson["headers"], name: string): string {
   return "";
 }
 
-function failureFor(result: RunResult): string | null {
+function failureFor(result: LightpandaScriptResult): string | null {
   if (result.missing) return null;
   if (result.cancelled) return CANCELLED_MESSAGE;
   if (result.timedOut) return TIMED_OUT_MESSAGE;
@@ -315,8 +339,155 @@ export function lightpandaLaunch(options: LightpandaRenderOptions = {}): string[
   return [lightpandaBinary(options)];
 }
 
+export function parseLightpandaVersion(output: string): string | null {
+  const match = /(?:^|[^\d.])(\d+\.\d+\.\d+)(?![\d.])/.exec(output);
+  return match ? match[1] : null;
+}
+
+export function compareVersions(left: string, right: string): number {
+  const leftParts = left.trim().split(".");
+  const rightParts = right.trim().split(".");
+  const length = Math.max(leftParts.length, rightParts.length);
+  for (let index = 0; index < length; index++) {
+    const leftValue = Number(leftParts[index] ?? 0);
+    const rightValue = Number(rightParts[index] ?? 0);
+    const leftNumber = Number.isFinite(leftValue) ? leftValue : 0;
+    const rightNumber = Number.isFinite(rightValue) ? rightValue : 0;
+    if (leftNumber !== rightNumber) return leftNumber > rightNumber ? 1 : -1;
+  }
+  return 0;
+}
+
+function lastNonEmptyLine(text: string): string {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return lines.length ? lines[lines.length - 1] : "";
+}
+
+function defaultScriptRunner(
+  args: string[],
+  options: { timeoutMs: number; signal?: AbortSignal },
+): Promise<LightpandaScriptResult> {
+  if (!existsSync(INSTALLER_SCRIPT)) {
+    return Promise.resolve({
+      code: null,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      cancelled: false,
+      missing: true,
+    });
+  }
+  return runLightpanda(["bash", INSTALLER_SCRIPT], args, {
+    timeoutMs: options.timeoutMs,
+    signal: options.signal,
+    spawn: spawnProcess as unknown as LightpandaSpawn,
+  });
+}
+
+export async function installedLightpandaVersion(
+  options: LightpandaRenderOptions = {},
+): Promise<string | null> {
+  const spawn = options.spawn ?? (spawnProcess as unknown as LightpandaSpawn);
+  const result = await runLightpanda(lightpandaLaunch(options), ["version"], {
+    timeoutMs: options.timeoutMs ?? PROBE_TIMEOUT_MS,
+    signal: options.signal,
+    spawn,
+  });
+  if (result.missing || result.timedOut || result.cancelled || result.code !== 0) return null;
+  return parseLightpandaVersion(result.stdout) ?? parseLightpandaVersion(result.stderr);
+}
+
+export async function latestLightpandaVersion(
+  options: LightpandaAdminOptions = {},
+): Promise<string | null> {
+  const runner = options.scriptRunner ?? defaultScriptRunner;
+  let result: LightpandaScriptResult;
+  try {
+    result = await runner(["--latest-version"], {
+      timeoutMs: LATEST_VERSION_TIMEOUT_MS,
+      signal: options.signal,
+    });
+  } catch {
+    return null;
+  }
+  if (result.missing || result.timedOut || result.cancelled || result.code !== 0) return null;
+  return parseLightpandaVersion(result.stdout.trim());
+}
+
+export function managedLightpandaPath(options: LightpandaRenderOptions = {}): string | null {
+  if (options.command?.length || options.settings?.command?.length) return null;
+  const launcher = installedLauncher();
+  if (!launcher) return null;
+  return lightpandaBinary(options) === launcher ? launcher : null;
+}
+
+function updateFailureMessage(result: LightpandaScriptResult): string {
+  if (result.timedOut) return "Lightpanda update timed out.";
+  if (result.cancelled) return "Lightpanda update cancelled.";
+  if (result.missing) return "Lightpanda installer script is not available.";
+  const detail = lastNonEmptyLine(result.stderr) || lastNonEmptyLine(result.stdout);
+  if (detail) return detail;
+  if (result.code !== null) return `Lightpanda installer exited with code ${result.code}.`;
+  return "Lightpanda update failed.";
+}
+
+export async function updateLightpanda(
+  options: LightpandaAdminOptions = {},
+): Promise<LightpandaUpdateResult> {
+  if (process.platform === "win32" && !options.scriptRunner) {
+    return {
+      ok: false,
+      version: null,
+      path: null,
+      error: "Lightpanda must be updated inside WSL2 on native Windows.",
+    };
+  }
+  if (installPromise) {
+    return {
+      ok: false,
+      version: null,
+      path: null,
+      error: "a Lightpanda installation is already in progress.",
+    };
+  }
+  if (updateInFlight) {
+    return {
+      ok: false,
+      version: null,
+      path: null,
+      error: "a Lightpanda update is already in progress.",
+    };
+  }
+  const runner = options.scriptRunner ?? defaultScriptRunner;
+  const targetVersion = options.targetVersion?.trim() || null;
+  const args = ["--force", "--no-configure", "--print-path"];
+  if (targetVersion) args.push(`--version=${targetVersion}`);
+  updateInFlight = true;
+  try {
+    let result: LightpandaScriptResult;
+    try {
+      result = await runner(args, { timeoutMs: UPDATE_TIMEOUT_MS, signal: options.signal });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, version: null, path: null, error: message || "Lightpanda update failed." };
+    }
+    if (result.missing || result.timedOut || result.cancelled || result.code !== 0) {
+      return { ok: false, version: null, path: null, error: updateFailureMessage(result) };
+    }
+    availability.clear();
+    const path = lastNonEmptyLine(result.stdout) || null;
+    const probed = await installedLightpandaVersion(options).catch(() => null);
+    const version = probed ?? targetVersion ?? null;
+    return { ok: true, version, path, error: "" };
+  } finally {
+    updateInFlight = false;
+  }
+}
 function runInstaller(): Promise<boolean> {
-  const script = fileURLToPath(new URL("./scripts/install-lightpanda.sh", import.meta.url));
+  const script = INSTALLER_SCRIPT;
   if (!existsSync(script)) return Promise.resolve(false);
   return new Promise<boolean>((resolve) => {
     let settled = false;

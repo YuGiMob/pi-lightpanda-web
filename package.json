@@ -25,6 +25,7 @@
     "web-search.ts",
     "web-fetch.ts",
     "lightpanda.ts",
+    "lightpanda-update.ts",
     "local-file.ts",
     "pdf-fetch.ts",
     "page-text.ts",

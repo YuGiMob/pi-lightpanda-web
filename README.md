@@ -62,6 +62,19 @@ Native Windows has no Lightpanda binary. On Linux the installer can bundle a new
 install directory when the system one is too old, so Lightpanda 1.0.x runs without touching system
 libraries.
 
+### Update checks
+
+In interactive sessions, once the managed install is available, the extension checks the newest
+stable Lightpanda release at most once every 24 hours. When a newer version exists, it notifies you
+once per version and shows `Lightpanda <version> available — /lightpanda update` in the footer.
+Updates are always user-triggered. The managed updater changes only the extension's managed install;
+custom binaries and command prefixes must be updated manually.
+
+Use `/lightpanda` (or `/lightpanda status`) to compare installed and latest versions and confirm an
+update, `/lightpanda check` to force a fresh check, and `/lightpanda update` to update immediately.
+Updates run `scripts/install-lightpanda.sh --force --no-configure --print-path --version=<latest>`
+and leave settings untouched.
+
 ## Tools
 
 Both tools show their target in the pi TUI: `web_search "query"` and `web_fetch <url>`.
