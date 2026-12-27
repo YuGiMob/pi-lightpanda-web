@@ -5,7 +5,13 @@ import { Container, SettingsList, Text } from "@earendil-works/pi-tui";
 import type { Component, SettingItem, SettingsListTheme } from "@earendil-works/pi-tui";
 import { agentDir } from "./agent-dir.ts";
 import { DEFAULT_ENGINE_NAMES, TEXT_ENGINES } from "./engines.ts";
-import { loadSearchSettings } from "./settings.ts";
+import { updateLightpanda, type LightpandaSettings, type LightpandaUpdateResult } from "./lightpanda.ts";
+import {
+  LIGHTPANDA_UPDATE_STATUS_KEY,
+  checkLightpandaUpdate,
+  type LightpandaUpdateCheckResult,
+} from "./lightpanda-update.ts";
+import { loadLightpandaSettings, loadSearchSettings } from "./settings.ts";
 
 const ENGINE_LABELS: Record<string, string> = {
   yep: "Yep",
@@ -33,6 +39,12 @@ export interface SearchConfig {
 
 export interface SearchConfigDraft {
   engines: Set<string>;
+}
+
+export interface SearchConfigDeps {
+  loadLightpandaSettings?: typeof loadLightpandaSettings;
+  checkLightpandaUpdate?: typeof checkLightpandaUpdate;
+  updateLightpanda?: typeof updateLightpanda;
 }
 
 export function toggleSearchConfig(draft: SearchConfigDraft, id: string, value: string): boolean {
@@ -157,14 +169,35 @@ function rule(theme: Theme): Component {
   };
 }
 
-export async function openSearchConfig(ctx: ExtensionCommandContext): Promise<void> {
+function manualRendererStatus(installed: string | null, latest: string | null): string {
+  return (
+    `Lightpanda installed ${installed ?? "unknown"}, latest ${latest ?? "unknown"}. ` +
+    "This renderer is configured outside the managed install and must be updated manually."
+  );
+}
+
+export async function openSearchConfig(ctx: ExtensionCommandContext, deps: SearchConfigDeps = {}): Promise<void> {
   if (ctx.mode !== "tui") {
     ctx.ui.notify("/search-config requires interactive mode", "error");
     return;
   }
+  const loadSettings = deps.loadLightpandaSettings ?? loadLightpandaSettings;
+  const checkUpdate = deps.checkLightpandaUpdate ?? checkLightpandaUpdate;
+  const updateBrowser = deps.updateLightpanda ?? updateLightpanda;
   let config: SearchConfig;
+  let lightpandaSettings: LightpandaSettings | null = null;
+  const loadLightpanda = async (): Promise<LightpandaSettings | null> => {
+    try {
+      return await loadSettings(ctx.cwd);
+    } catch {
+      return null;
+    }
+  };
   try {
-    config = await readSearchConfig(ctx.cwd);
+    [config, lightpandaSettings] = await Promise.all([
+      readSearchConfig(ctx.cwd),
+      loadLightpanda(),
+    ]);
   } catch (error) {
     ctx.ui.notify(`Search config: ${error instanceof Error ? error.message : String(error)}`, "error");
     return;
@@ -174,8 +207,20 @@ export async function openSearchConfig(ctx: ExtensionCommandContext): Promise<vo
       const draft: SearchConfigDraft = {
         engines: new Set(config.engines),
       };
+      const engineNames = engineOrder();
       let list: SettingsList;
       const status = new Text("", 1, 0);
+      let browserCheck: LightpandaUpdateCheckResult | null = null;
+      let browserBusy = false;
+      let browserActionText = "checking...";
+      const setBrowserAction = (value: string) => {
+        browserActionText = value;
+        list.updateValue("lightpanda-update", value);
+      };
+      const renderStatus = (text: string, color: "dim" | "error" | "success") => {
+        status.setText(theme.fg(color, text));
+        tui.requestRender();
+      };
       const persist = () => {
         void saveSearchConfig(config.file, { engines: [...draft.engines] })
           .then(
@@ -185,8 +230,43 @@ export async function openSearchConfig(ctx: ExtensionCommandContext): Promise<vo
           )
           .finally(() => tui.requestRender());
       };
+      const applyBrowserRows = (result: LightpandaUpdateCheckResult | null, failed = false) => {
+        if (lightpandaSettings?.enabled === false) {
+          list.updateValue("lightpanda-status", "disabled");
+          setBrowserAction("disabled");
+          tui.requestRender();
+          return;
+        }
+        if (failed || result === null) {
+          list.updateValue("lightpanda-status", "check failed");
+          setBrowserAction("check failed");
+          tui.requestRender();
+          return;
+        }
+        const { installed, latest, managed, updateAvailable } = result;
+        if (!managed) {
+          list.updateValue(
+            "lightpanda-status",
+            `${installed ?? "unknown"} (latest ${latest ?? "unknown"}) · custom`,
+          );
+          setBrowserAction("manual update only");
+        } else if (!latest) {
+          list.updateValue("lightpanda-status", installed ?? "not installed");
+          setBrowserAction("check failed");
+        } else if (!installed) {
+          list.updateValue("lightpanda-status", "not installed");
+          setBrowserAction("not installed");
+        } else if (updateAvailable) {
+          list.updateValue("lightpanda-status", `${installed} → ${latest}`);
+          setBrowserAction(`update to ${latest}`);
+        } else {
+          list.updateValue("lightpanda-status", `${installed} (up to date)`);
+          setBrowserAction("up to date");
+        }
+        tui.requestRender();
+      };
       const items: SettingItem[] = [
-        ...engineOrder().map((name) => ({
+        ...engineNames.map((name) => ({
           id: name,
           label: ENGINE_LABELS[name] ?? name,
           currentValue: draft.engines.has(name) ? "on" : "off",
@@ -200,14 +280,129 @@ export async function openSearchConfig(ctx: ExtensionCommandContext): Promise<vo
           values: ["defaults"],
           description: `Enable ${DEFAULT_ENGINE_NAMES.join(", ")}.`,
         },
+        {
+          id: "lightpanda-status",
+          label: "Lightpanda browser",
+          currentValue: "checking...",
+          description:
+            "Installed Lightpanda version and the newest stable release. The browser powers web_fetch and web_search.",
+        },
+        {
+          id: "lightpanda-update",
+          label: "Update Lightpanda",
+          currentValue: "checking...",
+          values: ["run"],
+          description:
+            "Pressing Enter checks for a newer stable release and installs it into the managed install; custom renderers must be updated manually.",
+        },
       ];
       const syncRows = () => {
-        for (const item of items) {
-          if (item.id === "reset") continue;
-          list.updateValue(item.id, draft.engines.has(item.id) ? "on" : "off");
+        for (const name of engineNames) {
+          list.updateValue(name, draft.engines.has(name) ? "on" : "off");
+        }
+      };
+      const performUpdate = async (version: string) => {
+        setBrowserAction("updating...");
+        renderStatus(`Updating Lightpanda to ${version}...`, "dim");
+        let result: LightpandaUpdateResult;
+        try {
+          result = await updateBrowser({ settings: lightpandaSettings, targetVersion: version });
+        } catch (error) {
+          result = {
+            ok: false,
+            version: null,
+            path: null,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+        if (result.ok) {
+          ctx.ui.setStatus(LIGHTPANDA_UPDATE_STATUS_KEY, undefined);
+          renderStatus(`Lightpanda updated to ${result.version ?? version}.`, "success");
+        } else {
+          renderStatus(`Lightpanda update failed: ${result.error}`, "error");
+        }
+        try {
+          const refreshed = await checkUpdate({ settings: lightpandaSettings });
+          browserCheck = refreshed;
+          applyBrowserRows(refreshed);
+        } catch {
+          browserCheck = null;
+          applyBrowserRows(null, true);
+        }
+      };
+      const forceCheckAndAct = async () => {
+        let fresh: LightpandaUpdateCheckResult;
+        try {
+          fresh = await checkUpdate({ settings: lightpandaSettings, force: true });
+        } catch {
+          browserCheck = null;
+          applyBrowserRows(null, true);
+          renderStatus("Could not check for a Lightpanda update.", "error");
+          return;
+        }
+        browserCheck = fresh;
+        applyBrowserRows(fresh);
+        if (!fresh.managed) {
+          renderStatus(manualRendererStatus(fresh.installed, fresh.latest), "dim");
+          return;
+        }
+        if (!fresh.installed) {
+          renderStatus("Lightpanda is not installed.", "error");
+          return;
+        }
+        if (!fresh.latest) {
+          renderStatus("Could not fetch the latest stable Lightpanda version.", "error");
+          return;
+        }
+        if (!fresh.updateAvailable) {
+          renderStatus(`Lightpanda ${fresh.installed} is up to date.`, "success");
+          return;
+        }
+        await performUpdate(fresh.latest);
+      };
+      const runBrowserAction = async () => {
+        if (browserBusy) return;
+        if (lightpandaSettings?.enabled === false) {
+          applyBrowserRows(browserCheck);
+          renderStatus("Lightpanda is disabled.", "error");
+          return;
+        }
+        const current = browserCheck;
+        if (current && !current.managed) {
+          applyBrowserRows(current);
+          renderStatus(manualRendererStatus(current.installed, current.latest), "dim");
+          return;
+        }
+        if (current?.managed && current.installed && current.latest && current.updateAvailable) {
+          browserBusy = true;
+          try {
+            await performUpdate(current.latest);
+          } finally {
+            browserBusy = false;
+          }
+          return;
+        }
+        if (current?.managed && !current.installed) {
+          applyBrowserRows(current);
+          renderStatus("Lightpanda is not installed.", "error");
+          return;
+        }
+        if (current) applyBrowserRows(current);
+        browserBusy = true;
+        try {
+          await forceCheckAndAct();
+        } finally {
+          browserBusy = false;
         }
       };
       const onChange = (id: string, value: string) => {
+        if (id === "lightpanda-status") return;
+        if (id === "lightpanda-update") {
+          setBrowserAction(browserActionText);
+          tui.requestRender();
+          void runBrowserAction();
+          return;
+        }
         if (!toggleSearchConfig(draft, id, value)) {
           list.updateValue(id, "on");
           tui.requestRender();
@@ -221,11 +416,34 @@ export async function openSearchConfig(ctx: ExtensionCommandContext): Promise<vo
       container.addChild(rule(theme));
       container.addChild(new Text(theme.fg("accent", theme.bold("Search config")), 1, 0));
       container.addChild(
-        new Text(theme.fg("dim", "Applies to the local Lightpanda search sweep; at least one engine stays on."), 1, 0),
+        new Text(
+          theme.fg("dim", "Applies to web_search engines and the local Lightpanda browser; at least one engine stays on."),
+          1,
+          0,
+        ),
       );
       container.addChild(list);
       container.addChild(status);
       container.addChild(rule(theme));
+      const runInitialCheck = async () => {
+        if (lightpandaSettings?.enabled === false) {
+          applyBrowserRows(null);
+          return;
+        }
+        browserBusy = true;
+        try {
+          const result = await checkUpdate({ settings: lightpandaSettings });
+          browserCheck = result;
+          applyBrowserRows(result);
+        } catch {
+          browserCheck = null;
+          applyBrowserRows(null, true);
+        } finally {
+          browserBusy = false;
+          tui.requestRender();
+        }
+      };
+      void runInitialCheck();
       return {
         render: (width: number) => container.render(width),
         invalidate: () => container.invalidate(),

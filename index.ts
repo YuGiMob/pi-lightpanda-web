@@ -5,7 +5,7 @@ import { openSearchConfig } from "./search-config.ts";
 import { collapseWhitespace } from "./html-to-md.ts";
 import { webSearch as defaultWebSearch } from "./web-search.ts";
 import { ensureLightpandaInstalled } from "./lightpanda.ts";
-import { announceLightpandaUpdate, runLightpandaCommand } from "./lightpanda-update.ts";
+import { announceLightpandaUpdate } from "./lightpanda-update.ts";
 import {
   DEFAULT_FETCH_TIMEOUT_MS,
   fetchPageText as defaultFetchPageText,
@@ -192,15 +192,9 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool(webSearchTool);
   pi.registerTool(webFetchTool);
   pi.registerCommand("search-config", {
-    description: "Configure web_search: enable or disable the Lightpanda-rendered engines",
+    description: "Configure web_search engines and update the Lightpanda browser",
     handler: async (_args, ctx) => {
       await openSearchConfig(ctx);
-    },
-  });
-  pi.registerCommand("lightpanda", {
-    description: "Show installed and latest Lightpanda versions, and update the browser",
-    handler: async (args, ctx) => {
-      await runLightpandaCommand(args, ctx);
     },
   });
 }

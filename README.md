@@ -66,13 +66,15 @@ libraries.
 
 In interactive sessions, once the managed install is available, the extension checks the newest
 stable Lightpanda release at most once every 24 hours. When a newer version exists, it notifies you
-once per version and shows `Lightpanda <version> available — /lightpanda update` in the footer.
+once per version with a pointer to `/search-config` and shows
+`Lightpanda <version> available — /search-config` in the footer.
 Updates are always user-triggered. The managed updater changes only the extension's managed install;
 custom binaries and command prefixes must be updated manually.
 
-Use `/lightpanda` (or `/lightpanda status`) to compare installed and latest versions and confirm an
-update, `/lightpanda check` to force a fresh check, and `/lightpanda update` to update immediately.
-Updates run `scripts/install-lightpanda.sh --force --no-configure --print-path --version=<latest>`
+Open `/search-config` to compare installed and latest versions in the **Lightpanda browser** row
+and update from the **Update Lightpanda** row. The update row checks for a newer stable release and
+installs it into the managed install; it never updates a custom renderer, which must be updated
+manually. Updates run `scripts/install-lightpanda.sh --force --no-configure --print-path --version=<latest>`
 and leave settings untouched.
 
 ## Tools
@@ -122,7 +124,7 @@ it served result pages belonging to unrelated queries, and that poisoned a sweep
 preempt the other engine. The sweep now lets every engine finish, so results are fused rather than first-come.
 Yahoo and Ecosia remain opt-in.
 
-Use `/search-config` to enable or disable engines; Ecosia and Yahoo are available as opt-ins. At least one engine must stay on.
+Use `/search-config` to enable or disable engines and to see or update the Lightpanda browser; Ecosia and Yahoo are available as opt-ins. At least one engine must stay on.
 
 ### web_fetch
 

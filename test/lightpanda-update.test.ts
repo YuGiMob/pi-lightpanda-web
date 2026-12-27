@@ -2,7 +2,6 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import {
   compareVersions,
   ensureLightpandaInstalled,
@@ -18,7 +17,7 @@ import {
 import {
   announceLightpandaUpdate,
   checkLightpandaUpdate,
-  runLightpandaCommand,
+  LIGHTPANDA_UPDATE_STATUS_KEY,
   type LightpandaUpdateState,
   type LightpandaUpdateUi,
 } from "../lightpanda-update.ts";
@@ -52,20 +51,6 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
     resolve = () => done();
   });
   return { promise, resolve };
-}
-
-function commandContext(
-  options: { mode?: string; cwd?: string; confirm?: boolean } = {},
-) {
-  const notify = vi.fn((_message: string, _type?: "info" | "warning" | "error") => {});
-  const setStatus = vi.fn((_key: string, _text: string | undefined) => {});
-  const confirm = vi.fn(async (_title: string, _message: string) => options.confirm ?? true);
-  const ctx = {
-    mode: options.mode ?? "tui",
-    cwd: options.cwd ?? root,
-    ui: { notify, setStatus, confirm },
-  } as unknown as ExtensionCommandContext;
-  return { ctx, notify, setStatus, confirm };
 }
 
 async function readState(file: string): Promise<LightpandaUpdateState> {
@@ -530,33 +515,33 @@ describe("announceLightpandaUpdate", () => {
     const first = ui();
     await announceLightpandaUpdate(first.value, options);
     expect(first.setStatus).toHaveBeenCalledWith(
-      "lightpanda-update",
-      "Lightpanda 1.0.11 available — /lightpanda update",
+      LIGHTPANDA_UPDATE_STATUS_KEY,
+      "Lightpanda 1.0.11 available — /search-config",
     );
     expect(first.notify).toHaveBeenCalledTimes(1);
     expect(first.notify.mock.calls[0][0]).toContain("1.0.11");
     expect(first.notify.mock.calls[0][0]).toContain("1.0.4");
-    expect(first.notify.mock.calls[0][0]).toContain("/lightpanda update");
+    expect(first.notify.mock.calls[0][0]).toContain("/search-config");
     expect(first.notify.mock.calls[0][1]).toBe("info");
     expect((await readState(stateFile)).notified).toBe("1.0.11");
     const second = ui();
     await announceLightpandaUpdate(second.value, options);
     expect(second.setStatus).toHaveBeenCalledWith(
-      "lightpanda-update",
-      "Lightpanda 1.0.11 available — /lightpanda update",
+      LIGHTPANDA_UPDATE_STATUS_KEY,
+      "Lightpanda 1.0.11 available — /search-config",
     );
     expect(second.notify).not.toHaveBeenCalled();
     installed = "1.0.11";
     const third = ui();
     await announceLightpandaUpdate(third.value, options);
-    expect(third.setStatus).toHaveBeenCalledWith("lightpanda-update", undefined);
+    expect(third.setStatus).toHaveBeenCalledWith(LIGHTPANDA_UPDATE_STATUS_KEY, undefined);
     expect(third.notify).not.toHaveBeenCalled();
     latest = "1.0.12";
     const fourth = ui();
     await announceLightpandaUpdate(fourth.value, { ...options, force: true, nowMs: 2000 });
     expect(fourth.setStatus).toHaveBeenCalledWith(
-      "lightpanda-update",
-      "Lightpanda 1.0.12 available — /lightpanda update",
+      LIGHTPANDA_UPDATE_STATUS_KEY,
+      "Lightpanda 1.0.12 available — /search-config",
     );
     expect(fourth.notify).toHaveBeenCalledTimes(1);
     expect((await readState(stateFile)).notified).toBe("1.0.12");
@@ -583,311 +568,3 @@ describe("announceLightpandaUpdate", () => {
   });
 });
 
-describe("runLightpandaCommand", () => {
-  function managedStubs(initialInstalled = "1.0.4", latest = "1.0.11") {
-    let installed = initialInstalled;
-    const spawn = makeSpawn((call) => {
-      if (call.args.at(-1) === "version") return { stdout: `${installed}\n`, code: 0 };
-      return { stdout: "", code: 1 };
-    });
-    const calls: { args: string[]; timeoutMs: number; signal?: AbortSignal }[] = [];
-    const scriptRunner: LightpandaScriptRunner = async (args, options) => {
-      calls.push({ args: [...args], timeoutMs: options.timeoutMs, signal: options.signal });
-      if (args.includes("--latest-version")) return scriptResult({ stdout: `${latest}\n` });
-      return scriptResult({ code: 1, stderr: "unexpected update" });
-    };
-    return {
-      spawn,
-      calls,
-      scriptRunner,
-      setInstalled: (version: string) => {
-        installed = version;
-      },
-    };
-  }
-
-  it("status confirms and then updates", async () => {
-    const stateFile = join(root, "status-yes.json");
-    const stubs = managedStubs();
-    const originalRunner = stubs.scriptRunner;
-    const scriptRunner: LightpandaScriptRunner = async (args, options) => {
-      if (args.includes("--latest-version")) return originalRunner(args, options);
-      stubs.setInstalled("1.0.11");
-      stubs.calls.push({ args: [...args], timeoutMs: options.timeoutMs, signal: options.signal });
-      return scriptResult({ stdout: `${launcher}\n` });
-    };
-    const { ctx, notify, setStatus, confirm } = commandContext({ confirm: true });
-    await runLightpandaCommand("", ctx, {
-      settings: MANAGED_SETTINGS,
-      stateFile,
-      spawn: stubs.spawn.spawnImpl,
-      scriptRunner,
-      nowMs: 1000,
-    });
-    expect(confirm).toHaveBeenCalledWith("Lightpanda update", expect.stringContaining("installed 1.0.4"));
-    const confirmMessage = confirm.mock.calls[0][1] as string;
-    expect(confirmMessage).toContain("latest 1.0.11");
-    expect(confirmMessage).toContain("update now?");
-    expect(setStatus).toHaveBeenNthCalledWith(1, "lightpanda-update", "Updating Lightpanda to 1.0.11...");
-    expect(setStatus).toHaveBeenLastCalledWith("lightpanda-update", undefined);
-    expect(notify).toHaveBeenCalledWith("Lightpanda updated to 1.0.11.", "info");
-    const updateCall = stubs.calls.find((call) => call.args.includes("--force"));
-    expect(updateCall?.args).toEqual([
-      "--force",
-      "--no-configure",
-      "--print-path",
-      "--version=1.0.11",
-    ]);
-  });
-
-  it("status does not update when the confirmation is declined", async () => {
-    const stateFile = join(root, "status-no.json");
-    const stubs = managedStubs();
-    const { ctx, notify, setStatus, confirm } = commandContext({ confirm: false });
-    await runLightpandaCommand("status", ctx, {
-      settings: MANAGED_SETTINGS,
-      stateFile,
-      spawn: stubs.spawn.spawnImpl,
-      scriptRunner: stubs.scriptRunner,
-      nowMs: 1000,
-    });
-    expect(confirm).toHaveBeenCalledTimes(1);
-    expect(notify).not.toHaveBeenCalled();
-    expect(setStatus).not.toHaveBeenCalled();
-    expect(stubs.calls).toHaveLength(1);
-    expect(stubs.calls[0].args).toEqual(["--latest-version"]);
-  });
-
-  it("status reports up to date without prompting", async () => {
-    const stubs = managedStubs("1.0.11", "1.0.11");
-    const { ctx, notify, confirm } = commandContext();
-    await runLightpandaCommand("status", ctx, {
-      settings: MANAGED_SETTINGS,
-      stateFile: join(root, "status-current.json"),
-      spawn: stubs.spawn.spawnImpl,
-      scriptRunner: stubs.scriptRunner,
-      nowMs: 1000,
-    });
-    expect(confirm).not.toHaveBeenCalled();
-    expect(notify).toHaveBeenCalledWith("Lightpanda 1.0.11 is up to date.", "info");
-  });
-
-  it("status reports custom renderers as manual updates", async () => {
-    const stateFile = join(root, "status-custom.json");
-    const spawn = makeSpawn(() => ({ stdout: "1.0.4\n", code: 0 }));
-    const calls: string[][] = [];
-    const scriptRunner: LightpandaScriptRunner = async (args) => {
-      calls.push(args);
-      return scriptResult({ stdout: "1.0.11\n" });
-    };
-    const { ctx, notify, confirm } = commandContext();
-    await runLightpandaCommand("status", ctx, {
-      settings: { enabled: true, binaryPath: "/opt/lightpanda", command: null },
-      stateFile,
-      spawn: spawn.spawnImpl,
-      scriptRunner,
-      nowMs: 1000,
-    });
-    expect(confirm).not.toHaveBeenCalled();
-    expect(calls).toEqual([["--latest-version"]]);
-    expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify.mock.calls[0][0]).toContain("installed 1.0.4");
-    expect(notify.mock.calls[0][0]).toContain("latest 1.0.11");
-    expect(notify.mock.calls[0][0]).toContain("must be updated manually");
-    expect(notify.mock.calls[0][1]).toBe("info");
-  });
-
-  it("update never runs the managed updater for a custom command prefix", async () => {
-    const stateFile = join(root, "update-custom.json");
-    const spawn = makeSpawn(() => ({ stdout: "1.0.4\n", code: 0 }));
-    const calls: string[][] = [];
-    const scriptRunner: LightpandaScriptRunner = async (args) => {
-      calls.push(args);
-      return scriptResult({ stdout: "1.0.11\n" });
-    };
-    const { ctx, notify, confirm } = commandContext();
-    await runLightpandaCommand("update", ctx, {
-      settings: { enabled: true, binaryPath: null, command: ["wsl.exe", "-e", "lightpanda"] },
-      stateFile,
-      spawn: spawn.spawnImpl,
-      scriptRunner,
-      nowMs: 1000,
-    });
-    expect(confirm).not.toHaveBeenCalled();
-    expect(calls).toEqual([["--latest-version"]]);
-    expect(notify).toHaveBeenCalledWith(expect.stringContaining("must be updated manually"), "info");
-  });
-
-  it("check forces a fresh latest lookup and does not update", async () => {
-    const stateFile = join(root, "check.json");
-    await writeFile(
-      stateFile,
-      JSON.stringify({ checkedAt: 1000, latest: "1.0.9", notified: null }),
-    );
-    const stubs = managedStubs("1.0.4", "1.0.11");
-    const { ctx, notify, confirm } = commandContext();
-    await runLightpandaCommand("check", ctx, {
-      settings: MANAGED_SETTINGS,
-      stateFile,
-      spawn: stubs.spawn.spawnImpl,
-      scriptRunner: stubs.scriptRunner,
-      nowMs: 1000,
-    });
-    expect(confirm).not.toHaveBeenCalled();
-    expect(stubs.calls).toHaveLength(1);
-    expect(stubs.calls[0].args).toEqual(["--latest-version"]);
-    expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify.mock.calls[0][0]).toContain("1.0.11");
-    expect(notify.mock.calls[0][0]).toContain("1.0.4");
-    expect(notify.mock.calls[0][0]).toContain("/lightpanda update");
-    expect(notify.mock.calls[0][1]).toBe("info");
-  });
-
-  it("check reports up-to-date and failure results", async () => {
-    const upToDate = managedStubs("1.0.11", "1.0.11");
-    const first = commandContext();
-    await runLightpandaCommand("check", first.ctx, {
-      settings: MANAGED_SETTINGS,
-      stateFile: join(root, "check-current.json"),
-      spawn: upToDate.spawn.spawnImpl,
-      scriptRunner: upToDate.scriptRunner,
-      nowMs: 1000,
-    });
-    expect(first.notify).toHaveBeenCalledWith("Lightpanda 1.0.11 is up to date.", "info");
-    const failing = commandContext();
-    await runLightpandaCommand("check", failing.ctx, {
-      settings: MANAGED_SETTINGS,
-      stateFile: join(root, "check-fail.json"),
-      spawn: upToDate.spawn.spawnImpl,
-      scriptRunner: async () => scriptResult({ code: 1, stderr: "offline" }),
-      nowMs: 1000,
-    });
-    expect(failing.notify).toHaveBeenCalledWith(
-      "Could not fetch the latest stable Lightpanda version.",
-      "error",
-    );
-  });
-
-  it("update runs immediately without confirmation on success", async () => {
-    const stateFile = join(root, "update-direct.json");
-    const stubs = managedStubs();
-    const scriptRunner: LightpandaScriptRunner = async (args, options) => {
-      if (args.includes("--latest-version")) return stubs.scriptRunner(args, options);
-      stubs.setInstalled("1.0.11");
-      stubs.calls.push({ args: [...args], timeoutMs: options.timeoutMs, signal: options.signal });
-      return scriptResult({ stdout: `${launcher}\n` });
-    };
-    const { ctx, notify, setStatus, confirm } = commandContext();
-    await runLightpandaCommand("update", ctx, {
-      settings: MANAGED_SETTINGS,
-      stateFile,
-      spawn: stubs.spawn.spawnImpl,
-      scriptRunner,
-      nowMs: 1000,
-    });
-    expect(confirm).not.toHaveBeenCalled();
-    expect(setStatus).toHaveBeenNthCalledWith(1, "lightpanda-update", "Updating Lightpanda to 1.0.11...");
-    expect(setStatus).toHaveBeenLastCalledWith("lightpanda-update", undefined);
-    expect(notify).toHaveBeenCalledWith("Lightpanda updated to 1.0.11.", "info");
-    expect(stubs.calls.some((call) => call.args.includes("--force"))).toBe(true);
-  });
-
-  it("update reports up to date and lookup errors", async () => {
-    const stubs = managedStubs("1.0.11", "1.0.11");
-    const current = commandContext();
-    await runLightpandaCommand("update", current.ctx, {
-      settings: MANAGED_SETTINGS,
-      stateFile: join(root, "update-current.json"),
-      spawn: stubs.spawn.spawnImpl,
-      scriptRunner: stubs.scriptRunner,
-      nowMs: 1000,
-    });
-    expect(current.notify).toHaveBeenCalledWith("Lightpanda 1.0.11 is up to date.", "info");
-    expect(stubs.calls.some((call) => call.args.includes("--force"))).toBe(false);
-    const failing = commandContext();
-    await runLightpandaCommand("update", failing.ctx, {
-      settings: MANAGED_SETTINGS,
-      stateFile: join(root, "update-fail-lookup.json"),
-      spawn: stubs.spawn.spawnImpl,
-      scriptRunner: async () => scriptResult({ code: 1 }),
-      nowMs: 1000,
-    });
-    expect(failing.notify).toHaveBeenCalledWith(
-      "Could not fetch the latest stable Lightpanda version.",
-      "error",
-    );
-  });
-
-  it("update reports updater failure and restores the availability status", async () => {
-    const stateFile = join(root, "update-fail.json");
-    const stubs = managedStubs("1.0.4", "1.0.11");
-    const scriptRunner: LightpandaScriptRunner = async (args, options) => {
-      if (args.includes("--latest-version")) return stubs.scriptRunner(args, options);
-      return scriptResult({ code: 1, stderr: "download failed\nchecksum mismatch\n" });
-    };
-    const { ctx, notify, setStatus, confirm } = commandContext();
-    await runLightpandaCommand("update", ctx, {
-      settings: MANAGED_SETTINGS,
-      stateFile,
-      spawn: stubs.spawn.spawnImpl,
-      scriptRunner,
-      nowMs: 1000,
-    });
-    expect(confirm).not.toHaveBeenCalled();
-    expect(setStatus.mock.calls).toEqual([
-      ["lightpanda-update", "Updating Lightpanda to 1.0.11..."],
-      ["lightpanda-update", undefined],
-      ["lightpanda-update", "Lightpanda 1.0.11 available — /lightpanda update"],
-    ]);
-    expect(notify).toHaveBeenCalledWith("Lightpanda update failed: checksum mismatch", "error");
-  });
-
-  it("unknown arguments report usage", async () => {
-    const stubs = managedStubs();
-    const { ctx, notify, confirm } = commandContext();
-    await runLightpandaCommand("bogus", ctx, {
-      settings: MANAGED_SETTINGS,
-      stateFile: join(root, "unknown.json"),
-      spawn: stubs.spawn.spawnImpl,
-      scriptRunner: stubs.scriptRunner,
-    });
-    expect(confirm).not.toHaveBeenCalled();
-    expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify.mock.calls[0][0]).toContain("Usage:");
-    expect(notify.mock.calls[0][0]).toContain("/lightpanda");
-    expect(notify.mock.calls[0][1]).toBe("error");
-    expect(stubs.calls).toHaveLength(0);
-  });
-
-  it("requires interactive mode", async () => {
-    const stubs = managedStubs();
-    const { ctx, notify } = commandContext({ mode: "json" });
-    await runLightpandaCommand("", ctx, {
-      settings: MANAGED_SETTINGS,
-      stateFile: join(root, "non-tui.json"),
-      spawn: stubs.spawn.spawnImpl,
-      scriptRunner: stubs.scriptRunner,
-    });
-    expect(notify).toHaveBeenCalledWith("/lightpanda requires interactive mode", "error");
-    expect(stubs.calls).toHaveLength(0);
-  });
-
-  it("loads settings from ctx.cwd when deps omit them", async () => {
-    const cwd = join(root, "project");
-    await mkdir(join(cwd, ".pi"), { recursive: true });
-    await writeFile(
-      join(cwd, ".pi", "settings.json"),
-      JSON.stringify({ webRender: { lightpandaPath: "/project/lightpanda" } }),
-    );
-    const spawn = makeSpawn(() => ({ stdout: "1.0.4\n", code: 0 }));
-    const { ctx, notify } = commandContext({ cwd });
-    await runLightpandaCommand("status", ctx, {
-      stateFile: join(root, "project-settings.json"),
-      spawn: spawn.spawnImpl,
-      scriptRunner: async () => scriptResult({ stdout: "1.0.11\n" }),
-      nowMs: 1000,
-    });
-    expect(spawn.calls[0].binary).toBe("/project/lightpanda");
-    expect(notify).toHaveBeenCalledWith(expect.stringContaining("must be updated manually"), "info");
-  });
-});

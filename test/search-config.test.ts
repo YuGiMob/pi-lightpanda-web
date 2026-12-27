@@ -2,7 +2,18 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { openSearchConfig, readSearchConfig, saveSearchConfig, toggleSearchConfig } from "../search-config.ts";
+import {
+  openSearchConfig,
+  readSearchConfig,
+  saveSearchConfig,
+  toggleSearchConfig,
+  type SearchConfigDeps,
+} from "../search-config.ts";
+import type { LightpandaSettings, LightpandaUpdateResult } from "../lightpanda.ts";
+import {
+  LIGHTPANDA_UPDATE_STATUS_KEY,
+  type LightpandaUpdateCheckResult,
+} from "../lightpanda-update.ts";
 import { DEFAULT_ENGINE_NAMES } from "../engines.ts";
 
 let root: string;
@@ -122,15 +133,42 @@ describe("search config toggles", () => {
 });
 
 describe("search config command", () => {
-  it("requires interactive mode", async () => {
-    const notify = vi.fn();
-    await openSearchConfig({ mode: "json", cwd: root, ui: { notify } } as never);
-    expect(notify).toHaveBeenCalledWith("/search-config requires interactive mode", "error");
-  });
+  const MANAGED_SETTINGS: LightpandaSettings = { enabled: true, binaryPath: null, command: null };
 
-  it("renders the engines", async () => {
-    let rendered = "";
-    const custom = async (
+  function checkResult(overrides: Partial<LightpandaUpdateCheckResult> = {}): LightpandaUpdateCheckResult {
+    return {
+      installed: "1.0.4",
+      latest: "1.0.11",
+      managed: true,
+      updateAvailable: true,
+      ...overrides,
+    };
+  }
+
+  function updateSuccess(version = "1.0.11"): LightpandaUpdateResult {
+    return { ok: true, version, path: "/managed/lightpanda", error: "" };
+  }
+
+  function updateFailure(error: string): LightpandaUpdateResult {
+    return { ok: false, version: null, path: null, error };
+  }
+
+  async function settle(): Promise<void> {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+
+  interface OverlayHandle {
+    component: { render(width: number): string[]; handleInput?: (data: string) => void };
+    render: () => string;
+    setStatus: ReturnType<typeof vi.fn>;
+  }
+
+  async function openOverlay(deps: SearchConfigDeps): Promise<OverlayHandle> {
+    const requestRender = vi.fn();
+    const notify = vi.fn();
+    const setStatus = vi.fn();
+    const holder: { component: OverlayHandle["component"] | null } = { component: null };
+    const custom = (
       factory: (
         tui: unknown,
         theme: unknown,
@@ -138,18 +176,218 @@ describe("search config command", () => {
         done: (result: unknown) => void,
       ) => unknown,
     ) => {
-      const component = factory(
-        { requestRender: () => {} },
+      holder.component = factory(
+        { requestRender },
         { fg: (_color: string, text: string) => text, bold: (text: string) => text },
         {},
         () => {},
-      ) as { render(width: number): string[] };
-      rendered = component.render(80).join("\n");
+      ) as OverlayHandle["component"];
+      return Promise.resolve();
     };
-    await openSearchConfig({ mode: "tui", cwd: root, ui: { custom, notify: () => {} } } as never);
-    expect(rendered).toMatch(/Yep\s+on/);
-    expect(rendered).toMatch(/Brave\s+on/);
-    expect(rendered).toMatch(/Yahoo\s+off/);
-    expect(rendered).toMatch(/Ecosia\s+off/);
+    await openSearchConfig(
+      { mode: "tui", cwd: root, ui: { custom, notify, setStatus } } as never,
+      deps,
+    );
+    if (!holder.component) throw new Error("overlay component was not created");
+    const overlay = holder.component;
+    return {
+      component: overlay,
+      render: () => overlay.render(120).join("\n"),
+      setStatus,
+    };
+  }
+
+  async function pressUpdateRow(overlay: OverlayHandle): Promise<void> {
+    for (let i = 0; i < 6; i++) overlay.component.handleInput?.("\x1b[B");
+    overlay.component.handleInput?.("\r");
+    await settle();
+  }
+
+  function squash(text: string): string {
+    return text.replace(/\s+/g, " ");
+  }
+
+  it("requires interactive mode", async () => {
+    const notify = vi.fn();
+    await openSearchConfig({ mode: "json", cwd: root, ui: { notify } } as never);
+    expect(notify).toHaveBeenCalledWith("/search-config requires interactive mode", "error");
+  });
+
+  it("renders the engines", async () => {
+    const overlay = await openOverlay({
+      loadLightpandaSettings: async () => MANAGED_SETTINGS,
+      checkLightpandaUpdate: async () =>
+        checkResult({ installed: "1.0.11", updateAvailable: false }),
+      updateLightpanda: async () => updateSuccess(),
+    });
+    await settle();
+    const text = overlay.render();
+    expect(text).toMatch(/Yep\s+on/);
+    expect(text).toMatch(/Brave\s+on/);
+    expect(text).toMatch(/Yahoo\s+off/);
+    expect(text).toMatch(/Ecosia\s+off/);
+  });
+
+  it("renders the Lightpanda status and update rows when an update is available", async () => {
+    const checkLightpandaUpdate = vi.fn(async () => checkResult());
+    const overlay = await openOverlay({
+      loadLightpandaSettings: async () => MANAGED_SETTINGS,
+      checkLightpandaUpdate,
+      updateLightpanda: vi.fn(),
+    });
+    await settle();
+    const text = overlay.render();
+    expect(text).toContain("Lightpanda browser");
+    expect(text).toContain("Update Lightpanda");
+    expect(text).toContain("1.0.4 → 1.0.11");
+    expect(text).toContain("update to 1.0.11");
+    expect(checkLightpandaUpdate).toHaveBeenCalledWith({ settings: MANAGED_SETTINGS });
+  });
+
+  it("renders up-to-date and custom renderer states", async () => {
+    const upToDate = await openOverlay({
+      loadLightpandaSettings: async () => MANAGED_SETTINGS,
+      checkLightpandaUpdate: async () =>
+        checkResult({ installed: "1.0.11", latest: "1.0.11", updateAvailable: false }),
+      updateLightpanda: vi.fn(),
+    });
+    await settle();
+    expect(upToDate.render()).toContain("1.0.11 (up to date)");
+    expect(upToDate.render()).toContain("up to date");
+
+    const custom = await openOverlay({
+      loadLightpandaSettings: async () => ({
+        enabled: true,
+        binaryPath: "/opt/lightpanda",
+        command: null,
+      }),
+      checkLightpandaUpdate: async () =>
+        checkResult({ installed: "1.0.4", latest: "1.0.11", managed: false, updateAvailable: true }),
+      updateLightpanda: vi.fn(),
+    });
+    await settle();
+    const text = custom.render();
+    expect(text).toContain("1.0.4 (latest 1.0.11) · custom");
+    expect(text).toContain("manual update only");
+  });
+
+  it("updates the managed browser from the update row and clears the footer status", async () => {
+    let updated = false;
+    const checkLightpandaUpdate = vi.fn(async () =>
+      updated
+        ? checkResult({ installed: "1.0.11", latest: "1.0.11", updateAvailable: false })
+        : checkResult(),
+    );
+    const updateLightpanda = vi.fn(async () => {
+      updated = true;
+      return updateSuccess();
+    });
+    const overlay = await openOverlay({
+      loadLightpandaSettings: async () => MANAGED_SETTINGS,
+      checkLightpandaUpdate,
+      updateLightpanda,
+    });
+    await settle();
+    await pressUpdateRow(overlay);
+    expect(updateLightpanda).toHaveBeenCalledWith({
+      settings: MANAGED_SETTINGS,
+      targetVersion: "1.0.11",
+    });
+    expect(checkLightpandaUpdate).toHaveBeenLastCalledWith({ settings: MANAGED_SETTINGS });
+    expect(overlay.setStatus).toHaveBeenCalledWith(LIGHTPANDA_UPDATE_STATUS_KEY, undefined);
+    const text = overlay.render();
+    expect(squash(text)).toContain("Lightpanda updated to 1.0.11.");
+    expect(text).toContain("1.0.11 (up to date)");
+  });
+
+  it("forces a fresh check when up to date and updates if a newer release appears", async () => {
+    let calls = 0;
+    const checkLightpandaUpdate = vi.fn(async (options: { force?: boolean } = {}) => {
+      calls++;
+      if (options.force) {
+        return checkResult({ installed: "1.0.11", latest: "1.0.12", updateAvailable: true });
+      }
+      if (calls === 1) {
+        return checkResult({ installed: "1.0.11", latest: "1.0.11", updateAvailable: false });
+      }
+      return checkResult({ installed: "1.0.12", latest: "1.0.12", updateAvailable: false });
+    });
+    const updateLightpanda = vi.fn(async () => updateSuccess("1.0.12"));
+    const overlay = await openOverlay({
+      loadLightpandaSettings: async () => MANAGED_SETTINGS,
+      checkLightpandaUpdate,
+      updateLightpanda,
+    });
+    await settle();
+    await pressUpdateRow(overlay);
+    expect(checkLightpandaUpdate).toHaveBeenNthCalledWith(2, {
+      settings: MANAGED_SETTINGS,
+      force: true,
+    });
+    expect(updateLightpanda).toHaveBeenCalledWith({
+      settings: MANAGED_SETTINGS,
+      targetVersion: "1.0.12",
+    });
+    expect(squash(overlay.render())).toContain("Lightpanda updated to 1.0.12.");
+  });
+
+  it("never updates a custom renderer from the update row", async () => {
+    const updateLightpanda = vi.fn(async () => updateSuccess());
+    const overlay = await openOverlay({
+      loadLightpandaSettings: async () => ({
+        enabled: true,
+        binaryPath: "/opt/lightpanda",
+        command: null,
+      }),
+      checkLightpandaUpdate: async () =>
+        checkResult({ installed: "1.0.4", latest: "1.0.11", managed: false, updateAvailable: true }),
+      updateLightpanda,
+    });
+    await settle();
+    await pressUpdateRow(overlay);
+    expect(updateLightpanda).not.toHaveBeenCalled();
+    const text = overlay.render();
+    expect(text).toContain("manual update only");
+    const squashed = squash(text);
+    expect(squashed).toContain("installed 1.0.4");
+    expect(squashed).toContain("latest 1.0.11");
+    expect(squashed).toContain("must be updated manually");
+  });
+
+  it("reports update failures and keeps the available update", async () => {
+    const checkLightpandaUpdate = vi.fn(async () => checkResult());
+    const updateLightpanda = vi.fn(async () => updateFailure("checksum mismatch"));
+    const overlay = await openOverlay({
+      loadLightpandaSettings: async () => MANAGED_SETTINGS,
+      checkLightpandaUpdate,
+      updateLightpanda,
+    });
+    await settle();
+    await pressUpdateRow(overlay);
+    expect(overlay.setStatus).not.toHaveBeenCalled();
+    const text = overlay.render();
+    expect(squash(text)).toContain("Lightpanda update failed: checksum mismatch");
+    expect(text).toContain("update to 1.0.11");
+  });
+
+  it("shows disabled browser rows and refuses to update when Lightpanda is disabled", async () => {
+    const updateLightpanda = vi.fn(async () => updateSuccess());
+    const checkLightpandaUpdate = vi.fn();
+    const overlay = await openOverlay({
+      loadLightpandaSettings: async () => ({ enabled: false, binaryPath: null, command: null }),
+      checkLightpandaUpdate,
+      updateLightpanda,
+    });
+    await settle();
+    expect(checkLightpandaUpdate).not.toHaveBeenCalled();
+    const initial = overlay.render();
+    expect(initial).toMatch(/Lightpanda browser\s+disabled/);
+    expect(initial).toMatch(/Update Lightpanda\s+disabled/);
+    await pressUpdateRow(overlay);
+    expect(updateLightpanda).not.toHaveBeenCalled();
+    const text = overlay.render();
+    expect(squash(text)).toContain("Lightpanda is disabled.");
+    expect(text).toMatch(/Lightpanda browser\s+disabled/);
+    expect(text).toMatch(/Update Lightpanda\s+disabled/);
   });
 });

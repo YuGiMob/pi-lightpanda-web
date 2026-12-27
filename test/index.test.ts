@@ -33,7 +33,7 @@ describe("extension registration", () => {
   it("registers the web tools and the search config command", () => {
     const harness = makeHarness();
     expect(harness.tools).toEqual(["web_search", "web_fetch"]);
-    expect(harness.commands).toEqual(["search-config", "lightpanda"]);
+    expect(harness.commands).toEqual(["search-config"]);
     expect(harness.handlers).toEqual(["session_start"]);
   });
 });

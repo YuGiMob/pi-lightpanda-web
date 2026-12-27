@@ -2,23 +2,17 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { agentDir } from "./agent-dir.ts";
 import {
   compareVersions,
   installedLightpandaVersion,
   latestLightpandaVersion,
   managedLightpandaPath,
-  updateLightpanda,
   type LightpandaAdminOptions,
-  type LightpandaScriptRunner,
-  type LightpandaSettings,
-  type LightpandaSpawn,
 } from "./lightpanda.ts";
-import { loadLightpandaSettings } from "./settings.ts";
 
 const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000;
-const STATUS_KEY = "lightpanda-update";
+export const LIGHTPANDA_UPDATE_STATUS_KEY = "lightpanda-update";
 
 export interface LightpandaUpdateState {
   checkedAt: number;
@@ -43,16 +37,6 @@ export interface LightpandaUpdateCheckResult {
 export interface LightpandaUpdateUi {
   notify(message: string, type?: "info" | "warning" | "error"): void;
   setStatus(key: string, text: string | undefined): void;
-}
-
-export interface LightpandaCommandDeps {
-  settings?: LightpandaSettings | null;
-  stateFile?: string;
-  scriptRunner?: LightpandaScriptRunner;
-  spawn?: LightpandaSpawn;
-  nowMs?: number;
-  maxAgeMs?: number;
-  force?: boolean;
 }
 
 function stateFilePath(options: { stateFile?: string }): string {
@@ -135,56 +119,7 @@ export async function checkLightpandaUpdate(
 }
 
 function availableStatus(version: string): string {
-  return `Lightpanda ${version} available — /lightpanda update`;
-}
-
-function externallyConfigured(options: LightpandaUpdateCheckOptions): boolean {
-  if (options.command?.length || options.settings?.command?.length) return true;
-  const configured =
-    options.binaryPath ?? options.settings?.binaryPath ?? process.env.PI_LIGHTPANDA_BIN?.trim();
-  return Boolean(configured);
-}
-
-function manualRendererMessage(installed: string | null, latest: string | null): string {
-  return (
-    `Lightpanda installed ${installed ?? "unknown"}, latest ${latest ?? "unknown"}. ` +
-    "This renderer is configured outside the managed install and must be updated manually."
-  );
-}
-
-function reportNonUpdateOutcome(
-  ctx: ExtensionCommandContext,
-  result: LightpandaUpdateCheckResult,
-  options: LightpandaUpdateCheckOptions,
-  latestFailureMessage: (installed: string | null) => string,
-  latestFirst = false,
-): boolean {
-  if (!result.managed) {
-    if (result.installed || result.latest || externallyConfigured(options)) {
-      ctx.ui.notify(manualRendererMessage(result.installed, result.latest), "info");
-    } else {
-      ctx.ui.notify("Lightpanda is not installed.", "error");
-    }
-    return true;
-  }
-  if (latestFirst && !result.latest) {
-    ctx.ui.notify(latestFailureMessage(result.installed), "error");
-    return true;
-  }
-  if (!result.installed) {
-    ctx.ui.notify(
-      result.latest
-        ? `Lightpanda is not installed. Latest stable version is ${result.latest}.`
-        : "Lightpanda is not installed.",
-      "error",
-    );
-    return true;
-  }
-  if (!result.latest) {
-    ctx.ui.notify(latestFailureMessage(result.installed), "error");
-    return true;
-  }
-  return false;
+  return `Lightpanda ${version} available — /search-config`;
 }
 
 export async function announceLightpandaUpdate(
@@ -196,16 +131,16 @@ export async function announceLightpandaUpdate(
   if (!result.managed) return;
   if (!result.installed || !result.latest) return;
   if (!result.updateAvailable) {
-    ui.setStatus(STATUS_KEY, undefined);
+    ui.setStatus(LIGHTPANDA_UPDATE_STATUS_KEY, undefined);
     return;
   }
-  ui.setStatus(STATUS_KEY, availableStatus(result.latest));
+  ui.setStatus(LIGHTPANDA_UPDATE_STATUS_KEY, availableStatus(result.latest));
   const file = stateFilePath(options);
   const stored = await readUpdateState(file);
   if (stored?.notified === result.latest) return;
   ui.notify(
     `Lightpanda ${result.latest} is available (installed ${result.installed}). ` +
-      "Run /lightpanda update to install it.",
+      "Open /search-config to update.",
     "info",
   );
   const now = options.nowMs ?? Date.now();
@@ -216,156 +151,3 @@ export async function announceLightpandaUpdate(
   });
 }
 
-async function performLightpandaUpdate(
-  ctx: ExtensionCommandContext,
-  version: string,
-  options: LightpandaUpdateCheckOptions,
-): Promise<void> {
-  ctx.ui.setStatus(STATUS_KEY, `Updating Lightpanda to ${version}...`);
-  const result = await updateLightpanda({
-    settings: options.settings,
-    spawn: options.spawn,
-    scriptRunner: options.scriptRunner,
-    targetVersion: version,
-  });
-  ctx.ui.setStatus(STATUS_KEY, undefined);
-  if (result.ok) {
-    ctx.ui.notify(`Lightpanda updated to ${version}.`, "info");
-    return;
-  }
-  ctx.ui.notify(`Lightpanda update failed: ${result.error}`, "error");
-  ctx.ui.setStatus(STATUS_KEY, availableStatus(version));
-}
-
-async function handleStatus(
-  ctx: ExtensionCommandContext,
-  options: LightpandaUpdateCheckOptions,
-): Promise<void> {
-  const result = await checkLightpandaUpdate(options);
-  if (
-    reportNonUpdateOutcome(
-      ctx,
-      result,
-      options,
-      (installed) => `Lightpanda ${installed} is installed; could not check the latest stable version.`,
-    )
-  ) {
-    return;
-  }
-  if (!result.installed || !result.latest) return;
-  if (result.updateAvailable) {
-    const confirmed = await ctx.ui.confirm(
-      "Lightpanda update",
-      `Lightpanda update: installed ${result.installed}, latest ${result.latest}. Do you want to update now?`,
-    );
-    if (confirmed) await performLightpandaUpdate(ctx, result.latest, options);
-    return;
-  }
-  ctx.ui.setStatus(STATUS_KEY, undefined);
-  ctx.ui.notify(`Lightpanda ${result.installed} is up to date.`, "info");
-}
-
-async function handleCheck(
-  ctx: ExtensionCommandContext,
-  options: LightpandaUpdateCheckOptions,
-): Promise<void> {
-  const result = await checkLightpandaUpdate({ ...options, force: true });
-  if (
-    reportNonUpdateOutcome(
-      ctx,
-      result,
-      options,
-      () => "Could not fetch the latest stable Lightpanda version.",
-    )
-  ) {
-    return;
-  }
-  if (result.updateAvailable) {
-    ctx.ui.notify(
-      `Lightpanda ${result.latest} is available (installed ${result.installed}). ` +
-        "Run /lightpanda update to update.",
-      "info",
-    );
-    return;
-  }
-  ctx.ui.setStatus(STATUS_KEY, undefined);
-  ctx.ui.notify(`Lightpanda ${result.installed} is up to date.`, "info");
-}
-
-async function handleUpdate(
-  ctx: ExtensionCommandContext,
-  options: LightpandaUpdateCheckOptions,
-): Promise<void> {
-  const checkOptions = { ...options, force: options.force ?? true };
-  const result = await checkLightpandaUpdate(checkOptions);
-  if (
-    reportNonUpdateOutcome(
-      ctx,
-      result,
-      checkOptions,
-      () => "Could not fetch the latest stable Lightpanda version.",
-      true,
-    )
-  ) {
-    return;
-  }
-  if (!result.installed || !result.latest) return;
-  if (!result.updateAvailable) {
-    ctx.ui.setStatus(STATUS_KEY, undefined);
-    ctx.ui.notify(`Lightpanda ${result.installed} is up to date.`, "info");
-    return;
-  }
-  await performLightpandaUpdate(ctx, result.latest, checkOptions);
-}
-
-export async function runLightpandaCommand(
-  args: string,
-  ctx: ExtensionCommandContext,
-  deps: LightpandaCommandDeps = {},
-): Promise<void> {
-  if (ctx.mode !== "tui") {
-    ctx.ui.notify("/lightpanda requires interactive mode", "error");
-    return;
-  }
-  const tokens = (args ?? "")
-    .trim()
-    .split(/\s+/)
-    .filter((token) => token.length > 0);
-  if (tokens.length > 1) {
-    ctx.ui.notify(
-      `Unknown argument: ${tokens.join(" ")}. Usage: /lightpanda [status|check|update]`,
-      "error",
-    );
-    return;
-  }
-  const subcommand = (tokens[0] ?? "status").toLowerCase();
-  if (subcommand !== "status" && subcommand !== "check" && subcommand !== "update") {
-    ctx.ui.notify(
-      `Unknown argument: ${tokens[0]}. Usage: /lightpanda [status|check|update]`,
-      "error",
-    );
-    return;
-  }
-  const settings =
-    deps.settings !== undefined
-      ? deps.settings
-      : await loadLightpandaSettings(ctx.cwd).catch(() => null);
-  const options: LightpandaUpdateCheckOptions = {
-    settings,
-    stateFile: deps.stateFile,
-    scriptRunner: deps.scriptRunner,
-    spawn: deps.spawn,
-    nowMs: deps.nowMs,
-    maxAgeMs: deps.maxAgeMs,
-    force: deps.force,
-  };
-  if (subcommand === "status") {
-    await handleStatus(ctx, options);
-    return;
-  }
-  if (subcommand === "check") {
-    await handleCheck(ctx, options);
-    return;
-  }
-  await handleUpdate(ctx, options);
-}
