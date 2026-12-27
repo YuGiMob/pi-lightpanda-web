@@ -252,6 +252,7 @@ async function handleStatus(
   ) {
     return;
   }
+  if (!result.installed || !result.latest) return;
   if (result.updateAvailable) {
     const confirmed = await ctx.ui.confirm(
       "Lightpanda update",
@@ -308,6 +309,7 @@ async function handleUpdate(
   ) {
     return;
   }
+  if (!result.installed || !result.latest) return;
   if (!result.updateAvailable) {
     ctx.ui.setStatus(STATUS_KEY, undefined);
     ctx.ui.notify(`Lightpanda ${result.installed} is up to date.`, "info");
